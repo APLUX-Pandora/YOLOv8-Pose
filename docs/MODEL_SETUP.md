@@ -13,6 +13,9 @@ Five single-stage YOLOv8-Pose variants (`640x640`, 17 COCO keypoints) are publis
 | Device | Device folder | Precisions |
 | --- | --- | --- |
 | QCS8550 | `qcs8550` | `w8a8` |
+| QCS9075 | `qcs9075` | `w8a8` |
+| QCS8625 | `qcs8625` | `w8a8` |
+| QCS8275 | `qcs8275` | `w8a8` |
 
 ## Download
 

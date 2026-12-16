@@ -71,7 +71,7 @@ Connect only the streams you want analyzed to `pandorayolov8posepreproc.sink_%u`
 | `model` | `string` | `""` | local path | at start | Path to YOLOv8-Pose model folder (`model.json` and SoC binary) |
 | `precision` | `string` | `""` | `w8a8` | at start | Quantization precision override (empty uses `default_precision`) |
 | `performance-mode` | `string` | `"burst"` | `burst`, `sustained_high_performance`, `high_performance`, `balanced`, `low_balanced`, `high_power_saver`, `power_saver`, `low_power_saver`, `extreme_power_saver`, `system_settings` | at start | QNN HTP performance mode |
-| `device-id` | `uint` | `0` | `0..15` | at start | Target Hexagon NPU device ID (e.g., `0` or `1` on dual-NPU SoCs; invalid IDs fail at `NULL -> READY`) |
+| `device-id` | `uint` | `0` | `>= 0` | at start | Target Hexagon NPU device ID (e.g., `0` or `1` on dual-NPU SoCs; invalid IDs fail at `NULL -> READY`) |
 | `batches` | `uint64` | `0` | read-only | read-only | Total completed NPU inference batches |
 | `last-inference-ms` | `double` | `0.0` | read-only | read-only | Native QNN HTP execution duration of the last batch in milliseconds |
 
