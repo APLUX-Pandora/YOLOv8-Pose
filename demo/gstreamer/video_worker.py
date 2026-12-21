@@ -119,10 +119,23 @@ def _blit_hud_nv12(buf, badge):
         return
     s0, o0 = vmeta.stride[0], vmeta.offset[0]
     s1, o1 = vmeta.stride[1], vmeta.offset[1]
+    if o0 < 0 or o1 < 0 or s0 < x0 + bw or s1 < x0 + bw:
+        return
     total = max(o0 + s0 * h, o1 + s1 * (h // 2))
     mem = buf.get_memory(0)
     if GstAllocators.is_fd_memory(mem) or GstAllocators.is_dmabuf_memory(mem):
+        if buf.n_memory() != 1 or mem.offset != 0:
+            return
         fd = GstAllocators.fd_memory_get_fd(mem)
+        if fd < 0:
+            return
+        try:
+            fd_size = os.fstat(fd).st_size
+        except OSError:
+            return
+        limit = min(mem.size, fd_size) if fd_size > 0 else 0
+        if total <= 0 or total > limit:
+            return
         try:
             fcntl.ioctl(fd, _DMA_BUF_IOCTL_SYNC, _DMA_BUF_SYNC_START_RW)
         except OSError:
@@ -142,7 +155,7 @@ def _blit_hud_nv12(buf, badge):
                 fcntl.ioctl(fd, _DMA_BUF_IOCTL_SYNC, _DMA_BUF_SYNC_END_RW)
             except OSError:
                 pass
-    elif buf.mini_object.is_writable():
+    elif buf.mini_object.is_writable() and total <= buf.get_size():
         try:
             for dy, row in enumerate(y_rows):
                 pos = o0 + (y0 + dy) * s0 + x0
@@ -270,6 +283,7 @@ class Worker:
 
     def build_pipeline(self):
         p = board_profile()
+        self.board_stack = p["BOARD_STACK"]
         hw = p["HW_CAPS"]
         w, h = OVERVIEW
         g = self.grid
@@ -302,19 +316,26 @@ class Worker:
                 f"sink_{i}::xpos={(i % g) * tw} sink_{i}::ypos={(i // g) * th} sink_{i}::width={tw} sink_{i}::height={th}"
                 for i in range(self.n)
             )
+        # On V4L2 stacks (e.g. Venus), compositor renegotiating framerate/colorimetry at runtime
+        # causes v4l2h264enc to reject caps; pin framerate=30/1 and colorimetry=bt601.
+        mix_caps = f"{hw},width={w},height={h}"
+        zoom_caps = "video/x-raw,framerate=30/1"
+        if p["BOARD_STACK"] == "v4l2":
+            mix_caps += ",framerate=30/1,colorimetry=bt601,interlace-mode=progressive,chroma-site=jpeg"
+            zoom_caps += ",colorimetry=bt601"
         parts.append(
             f'{p["COMPOSER"]} name=mix background={p["COMPOSER_BG"]} {p["COMPOSER_OPTS"]} {mix_pads} '
-            f'! {hw},width={w},height={h} ! {QUEUE_LEAKY} '
+            f'! {mix_caps} ! {QUEUE_LEAKY} '
             f'! {p["H264_ENC"]} {_enc_opts(OUTPUTS["overview"])} ! h264parse config-interval=-1 '
             f'! video/x-h264,stream-format=byte-stream,alignment=au '
             f'! appsink name=overview sync=true max-buffers=4 drop=false emit-signals=true'
         )
         # The hardware encoder stalls when its input caps change mid-stream (e.g., switching
-        # between different framerates). capssetter states one framerate; timestamps are untouched.
-        # No queue before the zoom encoder: hardware decoders reuse their few output buffers, and
-        # a frame held too long on this branch is overwritten by a later one.
+        # between different framerates or colorimetries). capssetter pins one caps; timestamps
+        # are untouched. No queue before the zoom encoder: hardware decoders reuse their few
+        # output buffers, and a frame held too long on this branch is overwritten by a later one.
         parts.append(
-            f'input-selector name=sel sync-streams=false ! capssetter caps=video/x-raw,framerate=30/1 '
+            f'input-selector name=sel sync-streams=false ! capssetter caps={zoom_caps} '
             f'! {p["H264_ENC"]} {_enc_opts(OUTPUTS["zoom"])} ! h264parse config-interval=-1 '
             f'! video/x-h264,stream-format=byte-stream,alignment=au '
             f'! appsink name=zoom sync=true max-buffers=4 drop=false emit-signals=true'
@@ -351,7 +372,7 @@ class Worker:
         def probe_cb(pad, info):
             self.frames[index] += 1
             badge = self.hud_badges[index]
-            if badge is not None:
+            if badge is not None and self.state in ("starting", "playing"):
                 buf = info.get_buffer()
                 if buf is not None:
                     try:
@@ -495,6 +516,18 @@ class Worker:
         self.sel = self.pipeline.get_by_name("sel")
         for name, output in self.outputs.items():
             self.pipeline.get_by_name(name).connect("new-sample", output.on_sample)
+        if self.board_stack == "v4l2":
+            # Prevent compositor from borrowing v4l2h264enc's sink buffer pool; when late
+            # streams arrive compositor reconfigures and flushes its output pool, which
+            # deactivates an active V4L2 encoder pool and aborts the pipeline.
+            def _drop_v4l2_alloc_pool(pad, info):
+                q = info.get_query()
+                if q is not None and q.type == Gst.QueryType.ALLOCATION:
+                    return Gst.PadProbeReturn.HANDLED
+                return Gst.PadProbeReturn.OK
+
+            self.pipeline.get_by_name("mix").get_static_pad("src").add_probe(
+                Gst.PadProbeType.QUERY_DOWNSTREAM, _drop_v4l2_alloc_pool)
         for i in range(self.n):
             self.pipeline.get_by_name(f"t{i}").get_static_pad("sink").add_probe(
                 Gst.PadProbeType.BUFFER, self.on_stream(i))

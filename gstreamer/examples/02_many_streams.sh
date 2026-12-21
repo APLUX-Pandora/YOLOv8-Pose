@@ -52,19 +52,18 @@ for (( i = 0; i < STREAMS; i++ )); do
 done
 COMP_PADS="${COMP_PADS# }"
 
-"$SYSTEM_PYTHON" - "$TMP_H264" "$STREAMS" "$DETECT" "$MODEL" "$PRECISION" "$SCORE_THRESHOLD" \
-    "$IOU_THRESHOLD" "$MAX_DETECTIONS" "$INTERVAL" "$BACKEND" "$DEVICE_ID" "$PORT" "$MOUNT" \
-    "$H264_DEC" "$H264_ENC" "$(h264_enc_opts 8000000)" "$HW_CAPS" "$COMPOSER" "$COMPOSER_OPTS" "$COMPOSER_BG" "$COMP_PADS" "$QUEUE" <<'PY' &
-import signal
+# On V4L2 stacks (e.g. QCS6490 Venus), compositor renegotiating colorimetry to bt709 at runtime
+# causes v4l2h264enc to reject caps; pin colorimetry=bt601 on the composed output.
+COMP_OUT_CAPS="${HW_CAPS},width=1920,height=1080,framerate=30/1"
+if [[ "$BOARD_STACK" == "v4l2" ]]; then
+    COMP_OUT_CAPS="${COMP_OUT_CAPS},colorimetry=bt601"
+fi
+
+LAUNCH="$("$SYSTEM_PYTHON" - "$TMP_H264" "$STREAMS" "$DETECT" "$MODEL" "$PRECISION" "$SCORE_THRESHOLD"     "$IOU_THRESHOLD" "$MAX_DETECTIONS" "$INTERVAL" "$BACKEND" "$DEVICE_ID"     "$H264_DEC" "$H264_ENC" "$(h264_enc_opts 8000000)" "$HW_CAPS" "$COMP_OUT_CAPS"     "$COMPOSER" "$COMPOSER_OPTS" "$COMPOSER_BG" "$COMP_PADS" "$QUEUE" <<'PY'
 import sys
-import gi
 
-gi.require_version("Gst", "1.0")
-gi.require_version("GstRtspServer", "1.0")
-from gi.repository import GLib, Gst, GstRtspServer
-
-(h264, n_str, detect_str, model, prec, st, it, max_det, interval, backend, dev_id, port, mount,
- dec, enc, enc_opts, hw_caps, composer, composer_opts, composer_bg, comp_pads, queue) = sys.argv[1:23]
+(h264, n_str, detect_str, model, prec, st, it, max_det, interval, backend, dev_id,
+ dec, enc, enc_opts, hw_caps, comp_out_caps, composer, composer_opts, composer_bg, comp_pads, queue) = sys.argv[1:22]
 n = int(n_str)
 detect_set = {int(x) for x in detect_str.split()} if detect_str.strip() else set(range(1, n + 1))
 batch_q = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0"
@@ -78,8 +77,8 @@ if any((i + 1) in detect_set for i in range(n)):
         f'! pandorayolov8posepost name=post score-threshold={st} iou-threshold={it} max-detections={max_det}'
     )
 parts.append(
-    f'{composer} name=comp background={composer_bg} {composer_opts} {comp_pads} ! {hw_caps},width=1920,height=1080,framerate=30/1 ! {leaky_q} '
-    f'! {enc} {enc_opts} ! h264parse '
+    f'{composer} name=comp background={composer_bg} {composer_opts} {comp_pads} ! {comp_out_caps} ! {leaky_q} '
+    f'! {enc} {enc_opts} ! h264parse config-interval=-1 '
     f'! rtph264pay name=pay0 pt=96 config-interval=1'
 )
 for i in range(n):
@@ -92,20 +91,10 @@ for i in range(n):
         parts.append(f'{src} ! pre.sink_{i} post.src_{i} ! {leaky_q} ! pandoraoverlay draw-boxes=false ! {leaky_q} ! {sink}')
     else:
         parts.append(f'{src} ! {sink}')
-
-Gst.init(None)
-server = GstRtspServer.RTSPServer()
-server.set_service(str(port))
-factory = GstRtspServer.RTSPMediaFactory()
-factory.set_launch("( " + " ".join(parts) + " )")
-factory.set_shared(True)
-server.get_mount_points().add_factory(mount, factory)
-server.attach(None)
-
-loop = GLib.MainLoop()
-signal.signal(signal.SIGINT, lambda *_: loop.quit())
-signal.signal(signal.SIGTERM, lambda *_: loop.quit())
-loop.run()
+print("( " + " ".join(parts) + " )")
 PY
+)"
+
+serve_rtsp "$PORT" "$MOUNT" "$LAUNCH" &
 MAIN_PID=$!
 wait "$MAIN_PID"
